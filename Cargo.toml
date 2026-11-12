@@ -49,6 +49,15 @@ anyhow = "1"
 # `mime::Mime` under the hood, but we never name the type ourselves, so it
 # flows through by inference without `mime` needing to be a direct dependency.
 mime_guess = "2"
+# `send_file` sources other than a local path: base64-decoded bytes, or an
+# https URL fetched with reqwest (already in the tree via matrix-sdk, same TLS
+# backend). imagesize reads image dimensions from the header; infer sniffs the
+# MIME type from magic bytes when the filename gives no hint.
+base64 = "0.22"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+percent-encoding = "2"
+imagesize = "0.13"
+infer = "0.19"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Opens the SSO login URL in the user's default browser for the `login_sso`

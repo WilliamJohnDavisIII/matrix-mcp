@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{anyhow, Context, Result};
 use matrix_sdk::{
-    attachment::AttachmentConfig,
+    attachment::{AttachmentConfig, AttachmentInfo, BaseImageInfo},
     authentication::matrix::MatrixSession,
     config::SyncSettings,
     deserialized_responses::TimelineEvent,
@@ -47,7 +47,7 @@ use matrix_sdk::{
             },
             AnySyncMessageLikeEvent, AnySyncTimelineEvent, InitialStateEvent, SyncMessageLikeEvent,
         },
-        EventId, OwnedEventId, OwnedUserId, RoomId, RoomOrAliasId, UserId,
+        EventId, OwnedEventId, OwnedUserId, RoomId, RoomOrAliasId, UInt, UserId,
     },
     store::RoomLoadSettings,
     Client, Room, RoomMemberships, SessionMeta, SessionTokens,
@@ -56,6 +56,78 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
+/// Largest file `send_file` will upload, before the homeserver's own limit.
+const MAX_SEND_FILE_BYTES: u64 = 20 * 1024 * 1024;
+/// Where `send_file` gets the file's bytes from.
+pub enum FileSource {
+    Path(String),
+    Base64(String),
+    Url(String),
+}
+fn check_size(len: u64, limit: u64) -> Result<()> {
+    if len > limit {
+        return Err(anyhow!(
+            "file is too large: {len} bytes, the limit is {limit} bytes ({} MB)",
+            limit / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
+/// Download an https URL for `send_file`: no cookies or credentials, at most
+/// 3 redirects (all https), 30 s overall, and no more than `limit` bytes.
+/// Returns the bytes and the URL's last path segment as a default filename.
+async fn download_https(url: &str, limit: u64) -> Result<(Vec<u8>, Option<String>)> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| anyhow!("invalid url '{url}': {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err(anyhow!("url must use https, got '{}'", parsed.scheme()));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(anyhow!("url must not contain credentials"));
+    }
+    let http = reqwest::Client::builder()
+        .user_agent(concat!("matrix-mcp/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() > 3 {
+                attempt.error("too many redirects (more than 3)")
+            } else if attempt.url().scheme() != "https" {
+                attempt.error("redirected to a non-https url")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .context("failed to build http client")?;
+    let mut response = http
+        .get(parsed.clone())
+        .send()
+        .await
+        .map_err(|e| anyhow!("failed to download '{url}': {e:#}"))?
+        .error_for_status()
+        .map_err(|e| anyhow!("failed to download '{url}': {e}"))?;
+    if let Some(len) = response.content_length() {
+        check_size(len, limit)?;
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| anyhow!("failed to download '{url}': {e:#}"))?
+    {
+        data.extend_from_slice(&chunk);
+        check_size(data.len() as u64, limit)?;
+    }
+    let name = parsed
+        .path_segments()
+        .and_then(|mut s| s.next_back())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            percent_encoding::percent_decode_str(s)
+                .decode_utf8_lossy()
+                .into_owned()
+        });
+    Ok((data, name))
+}
 /// How long a single `sync_once` is allowed to run before we give up.
 const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -1465,38 +1537,87 @@ impl MatrixManager {
         }))
     }
 
-    /// Upload a local file and send it to a room as an image, audio, video,
-    /// or generic file attachment, chosen automatically from its MIME type.
+    /// Upload a file and send it to a room as an image, audio, video, or
+    /// generic file attachment, chosen automatically from its MIME type. The
+    /// bytes come from a local path, base64 data, or an https URL. In
+    /// encrypted rooms the SDK encrypts the attachment before uploading.
     pub async fn send_file(
         &self,
         room_id: &str,
-        path: &str,
+        source: FileSource,
+        filename: Option<&str>,
+        mime_type: Option<&str>,
         caption: Option<&str>,
     ) -> Result<String> {
+        let explicit_mime = mime_type
+            .map(|m| {
+                m.parse::<mime_guess::Mime>()
+                    .map_err(|e| anyhow!("invalid mime_type '{m}': {e}"))
+            })
+            .transpose()?;
         let client = self.connected_client().await?;
         let room = Self::resolve_room(&client, room_id)?;
-
-        let data = tokio::fs::read(path)
-            .await
-            .with_context(|| format!("failed to read file '{path}'"))?;
-        let content_type = mime_guess::from_path(path).first_or_octet_stream();
-        let filename = std::path::Path::new(path)
-            .file_name()
-            .map(|f| f.to_string_lossy().into_owned())
+        let limit = match client.load_or_fetch_max_upload_size().await {
+            Ok(server) => MAX_SEND_FILE_BYTES.min(u64::from(server)),
+            Err(_) => MAX_SEND_FILE_BYTES,
+        };
+        let (data, default_name) = match source {
+            FileSource::Path(path) => {
+                let len = tokio::fs::metadata(&path)
+                    .await
+                    .with_context(|| format!("failed to read file '{path}'"))?
+                    .len();
+                check_size(len, limit)?;
+                let data = tokio::fs::read(&path)
+                    .await
+                    .with_context(|| format!("failed to read file '{path}'"))?;
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned());
+                (data, name)
+            }
+            FileSource::Base64(encoded) => {
+                let encoded: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
+                // Reject before decoding: 4 base64 chars carry 3 bytes.
+                check_size((encoded.len() as u64 / 4 * 3).saturating_sub(2), limit)?;
+                use base64::Engine as _;
+                let data = base64::engine::general_purpose::STANDARD
+                    .decode(&encoded)
+                    .map_err(|e| anyhow!("data_base64 is not valid base64: {e}"))?;
+                check_size(data.len() as u64, limit)?;
+                (data, None)
+            }
+            FileSource::Url(url) => download_https(&url, limit).await?,
+        };
+        let filename = filename
+            .map(str::to_owned)
+            .or(default_name)
+            .filter(|n| !n.is_empty())
             .unwrap_or_else(|| "file".to_string());
-
+        let content_type = explicit_mime
+            .or_else(|| mime_guess::from_path(&filename).first())
+            .or_else(|| infer::get(&data).and_then(|t| t.mime_type().parse().ok()))
+            .unwrap_or(mime_guess::mime::APPLICATION_OCTET_STREAM);
         let mut config = AttachmentConfig::new();
+        if content_type.type_() == mime_guess::mime::IMAGE {
+            if let Ok(dim) = imagesize::blob_size(&data) {
+                config = config.info(AttachmentInfo::Image(BaseImageInfo {
+                    width: UInt::new(dim.width as u64),
+                    height: UInt::new(dim.height as u64),
+                    size: UInt::new(data.len() as u64),
+                    ..Default::default()
+                }));
+            }
+        }
         if let Some(caption) = caption {
             config = config.caption(Some(TextMessageEventContent::plain(caption)));
         }
-
         let response = room
             .send_attachment(filename, &content_type, data, config)
             .await
             .context("failed to send attachment")?;
         Ok(response.event_id.to_string())
     }
-
     /// Download the media attached to a message event and save it to a local
     /// path.
     pub async fn download_media(

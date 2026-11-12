@@ -10,7 +10,7 @@ use rmcp::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::matrix::MatrixManager;
+use crate::matrix::{FileSource, MatrixManager};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct LoginArgs {
@@ -260,9 +260,28 @@ pub struct SendFileArgs {
     #[schemars(description = "Target room id, e.g. !abc123:matrix.org.")]
     pub room_id: String,
     #[schemars(
-        description = "Path to a local file to upload and send. Its MIME type is guessed from the extension."
+        description = "Path to a file on the machine running this server. Give exactly one of \
+        path, data_base64 or url; remote callers should use data_base64 or url."
     )]
-    pub path: String,
+    pub path: Option<String>,
+    #[schemars(
+        description = "The file's bytes, base64-encoded (standard alphabet). Requires filename."
+    )]
+    pub data_base64: Option<String>,
+    #[schemars(
+        description = "An https URL the server downloads (up to 3 redirects, 30 s, no cookies or auth)."
+    )]
+    pub url: Option<String>,
+    #[schemars(
+        description = "File name shown in the room. Required with data_base64; defaults to the \
+        path's file name or the URL's last path segment."
+    )]
+    pub filename: Option<String>,
+    #[schemars(
+        description = "MIME type, e.g. image/png. Optional; otherwise guessed from the filename, \
+        then from the file's bytes."
+    )]
+    pub mime_type: Option<String>,
     #[schemars(description = "Optional caption to send alongside the file.")]
     pub caption: Option<String>,
 }
@@ -949,17 +968,50 @@ impl MatrixServer {
     }
 
     #[tool(
-        description = "Upload a local file and send it to a room as an image, audio, video, \
-        or generic file attachment (chosen automatically from its MIME type).",
+        description = "Upload a file and send it to a room as an image, audio, video, or \
+        generic file attachment (chosen automatically from its MIME type). Give exactly one \
+        source: path (local to this server), data_base64 (with filename), or an https url. \
+        Max 20 MB, or the homeserver's upload limit if lower.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn send_file(
         &self,
         Parameters(args): Parameters<SendFileArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        let source = match (args.path, args.data_base64, args.url) {
+            (Some(p), None, None) => FileSource::Path(p),
+            (None, Some(d), None) => {
+                if args.filename.as_deref().is_none_or(str::is_empty) {
+                    return Err(ErrorData::invalid_params(
+                        "filename is required with data_base64",
+                        None,
+                    ));
+                }
+                FileSource::Base64(d)
+            }
+            (None, None, Some(u)) => FileSource::Url(u),
+            (None, None, None) => {
+                return Err(ErrorData::invalid_params(
+                    "one file source is required: path, data_base64 or url",
+                    None,
+                ))
+            }
+            _ => {
+                return Err(ErrorData::invalid_params(
+                    "give only one file source: path, data_base64 or url",
+                    None,
+                ))
+            }
+        };
         let event_id = self
             .matrix
-            .send_file(&args.room_id, &args.path, args.caption.as_deref())
+            .send_file(
+                &args.room_id,
+                source,
+                args.filename.as_deref(),
+                args.mime_type.as_deref(),
+                args.caption.as_deref(),
+            )
             .await
             .map_err(err)?;
         json_result(serde_json::json!({
